@@ -1,17 +1,21 @@
-"""Bot de links SIN servidor: GitHub lo ejecuta solo a las 9:00, 13:00 y 17:00 (hora de España).
+"""Bot de links SIN servidor. GitHub lo ejecuta cada 10 minutos.
 
 Cada ejecución:
-  - lee los mensajes nuevos que has enviado al canal/grupo (Telegram los guarda 24 h)
-  - 9:00 y 17:00: los vuelve a publicar con la plantilla (9:00 con saludo del día)
-  - 13:00: recordatorio, 1 de cada 2 días, rotando
+  - lee los productos nuevos que enviaste al grupo de origen (Telegram los guarda 24 h)
+  - espera a que termines de enviarlos (2,5 min sin mensajes nuevos) para publicarlos todos juntos
+  - si es el primer envío del día: antes manda el saludo del día
+  - publica los productos con la plantilla
+  - si toca (1 de cada 2 días): al final manda el aviso del código
 Solo usa la librería estándar de Python.
 """
 import os, re, json, sys, time, urllib.request, urllib.error
-from datetime import datetime
+from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
 # ====== CONFIGURACIÓN ======
 TOKEN = os.environ.get("BOT_TOKEN", "")
+
+
 def chat(v):
     """Acepta un ID numérico (-100...) o el @usuario de un canal público."""
     v = v.strip()
@@ -19,19 +23,18 @@ def chat(v):
 
 
 CHAT_ID = chat(os.environ.get("CHAT_ID", ""))          # DESTINO: tu canal (-100... o @usuario)
-# ORIGEN: chat donde envías los productos (un grupo, por ejemplo). Si está vacío, se lee del mismo CHAT_ID.
+# ORIGEN: grupo donde envías los productos. Si está vacío, se lee del mismo CHAT_ID.
 ORIGEN = chat(os.environ.get("ORIGEN_ID", "") or str(CHAT_ID))
 CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()    # segundo canal/grupo (opcional)
 DESTINOS = [CHAT_ID] + ([chat(CHAT_ID_2)] if CHAT_ID_2 else [])
-ACCION = os.environ.get("ACCION", "auto")              # auto | productos | recordatorio
 TZ = ZoneInfo("Europe/Madrid")
-HORA_PRODUCTOS = (9, 17)
-HORA_RECORDATORIO = 13
-PAUSA = 3.2
+ESPERA_SEG = int(os.environ.get("ESPERA") or 150)      # segundos sin mensajes nuevos antes de publicar
+PAUSA = 3.2                                            # segundos entre mensajes
+ESTADO = "estado.json"                                 # recuerda el último saludo y aviso
 
-PLANTILLA = "🏷️{nombre}\n\n🔗{link}\n\nCÓDIGO: SCM14 (14% OFF)✅"
+PLANTILLA = "🏷️ {nombre}\n\n🔗 {link}\n\nCÓDIGO ---> SCM14 (14% OFF)✅"
 
-# 0=lunes ... 6=domingo (solo se envía si ese día hay productos a las 9:00)
+# Saludo del primer envío del día. 0=lunes ... 6=domingo (los días que no estén, no llevan saludo)
 SALUDOS = {
     0: "Buenos días gente, ¡vamos a empezar esta semana a tope! 💪🔥 Aquí os dejo los links de hoy 👇",
     3: "Feliz jueves 😎 Aquí los links de hoy 👇",
@@ -39,6 +42,7 @@ SALUDOS = {
     6: "Aprovechad este último día de la semana 🙌 ¡Vamos con los links! 👇",
 }
 
+# Avisos que se mandan DESPUÉS de los links, rotando, uno cada INTERVALO_DIAS días
 RECORDATORIOS = [
     "🔥 Código: SCM14 para un 14% de descuento en Hacoo y YepExpress 🔥\n\n"
     "🔁 Para volver a utilizar el código debéis crear una cuenta totalmente nueva y pedir desde ella. 🔁\n\n"
@@ -71,6 +75,10 @@ def api(metodo, **params):
             raise RuntimeError(f"Telegram {metodo} falló: HTTP {e.code} {cuerpo}") from None
 
 
+def hoy():
+    return datetime.now(TZ).date()
+
+
 def extraer_link(m):
     texto = m.get("caption") or m.get("text") or ""
     for ent in (m.get("caption_entities") or m.get("entities") or []):
@@ -84,11 +92,20 @@ def extraer_link(m):
     return f.group(0) if f else None
 
 
+def limpiar_nombre(n):
+    """Quita lo que va entre paréntesis y pone cada palabra empezando en mayúscula."""
+    n = re.sub(r"\s*[\(（][^\)）]*[\)）]", "", n)
+    n = re.sub(r"\s+", " ", n).strip()
+    return " ".join(w[:1].upper() + w[1:] for w in n.split()) or "Producto"
+
+
 def extraer_nombre(m):
     for linea in (m.get("caption") or m.get("text") or "").splitlines():
-        linea = URL_RE.sub("", linea).strip(" -:🔗🏷️")
+        linea = URL_RE.sub("", linea)
+        linea = re.sub(r"^[^\w(]+", "", linea)       # quita emojis/símbolos del principio
+        linea = linea.strip(" -:")
         if linea:
-            return linea
+            return limpiar_nombre(linea)
     return "Producto"
 
 
@@ -119,7 +136,7 @@ def productos_de(updates):
         if not link:
             continue
         out.append({"foto": m["photo"][-1]["file_id"] if m.get("photo") else None,
-                    "link": link, "nombre": extraer_nombre(m)})
+                    "link": link, "nombre": extraer_nombre(m), "fecha": m.get("date", 0)})
     return out
 
 
@@ -131,8 +148,42 @@ def enviar(texto, foto=None):
             api("sendMessage", chat_id=d, text=texto)
 
 
-def publicar_productos(con_saludo):
-    saludo_enviado = False
+def cargar_estado():
+    try:
+        return json.load(open(ESTADO))
+    except Exception:
+        return {}
+
+
+def guardar_estado(est):
+    if est != cargar_estado():
+        json.dump(est, open(ESTADO, "w"), ensure_ascii=False, indent=1)
+
+
+def saludo_si_toca(est):
+    s = SALUDOS.get(hoy().weekday())
+    if s and est.get("saludo") != hoy().isoformat():
+        enviar(s)
+        est["saludo"] = hoy().isoformat()
+        time.sleep(PAUSA)
+
+
+def recordatorio_si_toca(est):
+    ult = est.get("recordatorio")
+    if ult and (hoy() - date.fromisoformat(ult)).days < INTERVALO_DIAS:
+        return
+    i = est.get("i", 0)
+    time.sleep(PAUSA)
+    enviar(RECORDATORIOS[i % len(RECORDATORIOS)])
+    est["recordatorio"] = hoy().isoformat()
+    est["i"] = i + 1
+
+
+def main():
+    if not TOKEN or not CHAT_ID:
+        sys.exit("Faltan BOT_TOKEN o CHAT_ID (secretos de GitHub)")
+    print(f"Hora en España: {datetime.now(TZ):%Y-%m-%d %H:%M}")
+    est = cargar_estado()
     total = 0
     while True:
         updates = api("getUpdates", timeout=0, limit=100,
@@ -140,12 +191,11 @@ def publicar_productos(con_saludo):
         if not updates:
             break
         prods = productos_de(updates)
-        if prods and con_saludo and not saludo_enviado:
-            s = SALUDOS.get(datetime.now(TZ).weekday())
-            if s:
-                enviar(s)
-                time.sleep(PAUSA)
-            saludo_enviado = True
+        if prods and time.time() - max(p["fecha"] for p in prods) < ESPERA_SEG:
+            print("Aún estás enviando productos: espero a la próxima ejecución")
+            break   # sin confirmar: se leerán de nuevo en la siguiente
+        if prods and total == 0:
+            saludo_si_toca(est)
         for p in prods:
             enviar(PLANTILLA.format(link=p["link"], nombre=p["nombre"]), p["foto"])
             time.sleep(PAUSA)
@@ -154,33 +204,10 @@ def publicar_productos(con_saludo):
         api("getUpdates", offset=updates[-1]["update_id"] + 1, limit=1, timeout=0)
         if len(updates) < 100:
             break
+    if total:
+        recordatorio_si_toca(est)
+    guardar_estado(est)
     print(f"Productos publicados: {total}")
-
-
-def recordatorio(forzar):
-    n = datetime.now(TZ).date().toordinal()
-    if not forzar and n % INTERVALO_DIAS != 0:
-        print("Hoy no toca recordatorio")
-        return
-    enviar(RECORDATORIOS[(n // INTERVALO_DIAS) % len(RECORDATORIOS)])
-    print("Recordatorio enviado")
-
-
-def main():
-    if not TOKEN or not CHAT_ID:
-        sys.exit("Faltan BOT_TOKEN o CHAT_ID (secretos de GitHub)")
-    ahora = datetime.now(TZ)
-    print(f"Hora en España: {ahora:%Y-%m-%d %H:%M}, acción: {ACCION}")
-    if ACCION == "productos":
-        publicar_productos(con_saludo=False)
-    elif ACCION == "recordatorio":
-        recordatorio(forzar=True)
-    elif ahora.hour in HORA_PRODUCTOS:
-        publicar_productos(con_saludo=(ahora.hour == HORA_PRODUCTOS[0]))
-    elif ahora.hour == HORA_RECORDATORIO:
-        recordatorio(forzar=False)
-    else:
-        print("No es la hora de publicar (el horario de verano/invierno hace que haya ejecuciones de sobra).")
 
 
 if __name__ == "__main__":
