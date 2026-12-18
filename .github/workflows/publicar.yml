@@ -12,11 +12,17 @@ from zoneinfo import ZoneInfo
 
 # ====== CONFIGURACIÓN ======
 TOKEN = os.environ.get("BOT_TOKEN", "")
-CHAT_ID = int(os.environ.get("CHAT_ID", "0"))          # DESTINO: tu canal (empieza por -100...)
+def chat(v):
+    """Acepta un ID numérico (-100...) o el @usuario de un canal público."""
+    v = v.strip()
+    return int(v) if re.fullmatch(r"-?\d+", v) else v
+
+
+CHAT_ID = chat(os.environ.get("CHAT_ID", ""))          # DESTINO: tu canal (-100... o @usuario)
 # ORIGEN: chat donde envías los productos (un grupo, por ejemplo). Si está vacío, se lee del mismo CHAT_ID.
-ORIGEN = int(os.environ.get("ORIGEN_ID", "").strip() or CHAT_ID)
+ORIGEN = chat(os.environ.get("ORIGEN_ID", "") or str(CHAT_ID))
 CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()    # segundo canal/grupo (opcional)
-DESTINOS = [CHAT_ID] + ([int(CHAT_ID_2)] if CHAT_ID_2 else [])
+DESTINOS = [CHAT_ID] + ([chat(CHAT_ID_2)] if CHAT_ID_2 else [])
 ACCION = os.environ.get("ACCION", "auto")              # auto | productos | recordatorio
 TZ = ZoneInfo("Europe/Madrid")
 HORA_PRODUCTOS = (9, 17)
@@ -86,6 +92,12 @@ def extraer_nombre(m):
     return "Producto"
 
 
+def es_origen(c):
+    if isinstance(ORIGEN, int):
+        return c["id"] == ORIGEN
+    return ("@" + c.get("username", "")).lower() == ORIGEN.lower()
+
+
 def productos_de(updates):
     out = []
     vistos = set()
@@ -93,7 +105,7 @@ def productos_de(updates):
         m = u.get("channel_post") or u.get("message")
         if not m:
             continue
-        if m["chat"]["id"] != ORIGEN:
+        if not es_origen(m["chat"]):
             if m["chat"]["id"] not in vistos:
                 vistos.add(m["chat"]["id"])
                 print(f"Mensaje de otro chat ignorado: id={m['chat']['id']} nombre={m['chat'].get('title')}")
@@ -172,4 +184,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main() 
+    main()
